@@ -41,7 +41,7 @@ const sanitize = (n) => n.replace(/[^a-zA-Z0-9\-_]/g, "_");
 // localStorage helpers
 const store = {
   get(k) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : null; } catch { return null; } },
-  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch { return false; } },
 };
 
 async function aiEstimate(foodName) {
@@ -55,7 +55,7 @@ async function aiEstimate(foodName) {
 }
 
 // Perkecil foto sebelum dikirim biar hemat token
-async function resizeImage(file, max = 1000) {
+async function resizeImage(file, max = 1000, quality = 0.8) {
   const url = URL.createObjectURL(file);
   try {
     const img = new Image();
@@ -66,7 +66,7 @@ async function resizeImage(file, max = 1000) {
     canvas.width = Math.round(img.width * scale);
     canvas.height = Math.round(img.height * scale);
     canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
-    return canvas.toDataURL("image/jpeg", 0.8);
+    return canvas.toDataURL("image/jpeg", quality);
   } finally {
     URL.revokeObjectURL(url);
   }
@@ -129,6 +129,10 @@ export default function App() {
   const [manual, setManual] = useState({ name:"", cal:"", p:"", c:"", f:"" });
   const [pf, setPf] = useState({ name:"", tdee:"2500", p:"150", c:"300", f:"70" });
   const [photo, setPhoto] = useState("");
+  const [items, setItems] = useState([]);
+  const [photoNote, setPhotoNote] = useState("");
+  const [thumb, setThumb] = useState("");
+  const [selDate, setSelDate] = useState(today());
   const inputRef = useRef(null);
   const photoReq = useRef(0);
 
@@ -144,7 +148,15 @@ export default function App() {
 
   const switchUser = (name) => { setCur(name); setLogs(store.get("mt-l-" + sanitize(name)) || []); };
   const saveProfiles = (p) => { setProfiles(p); store.set("mt-profiles", p); };
-  const saveLogs = (name, l) => { setLogs(l); store.set("mt-l-" + sanitize(name), l); };
+  const saveLogs = (name, l) => {
+    // Thumbnail cuma disimpen buat 7 hari terakhir biar storage HP gak penuh
+    const limit = new Date(); limit.setDate(limit.getDate() - 6);
+    const strip = (day) => ({ ...day, foods: day.foods.map(({ thumb, ...f }) => f) });
+    const trimmed = l.map(day => day.date < dateKey(limit) ? strip(day) : day);
+    setLogs(trimmed);
+    const key = "mt-l-" + sanitize(name);
+    if (!store.set(key, trimmed)) store.set(key, trimmed.map(strip));
+  };
 
   const addProfile = () => {
     if (!pf.name.trim()) return;
@@ -173,7 +185,7 @@ export default function App() {
     setAiLoading(false);
   };
 
-  const resetPhoto = () => { photoReq.current++; setPhoto(""); setPicked(null); setGrams(""); setAiError(""); setAiLoading(false); };
+  const resetPhoto = () => { photoReq.current++; setPhoto(""); setThumb(""); setItems([]); setPhotoNote(""); setPicked(null); setGrams(""); setAiError(""); setAiLoading(false); };
 
   const doPhoto = async (e) => {
     const file = e.target.files?.[0];
@@ -186,10 +198,13 @@ export default function App() {
       const dataUrl = await resizeImage(file);
       if (id !== photoReq.current) return;
       setPhoto(dataUrl);
+      const small = await resizeImage(file, 120, 0.6);
+      if (id !== photoReq.current) return;
+      setThumb(small);
       const result = await aiEstimatePhoto(dataUrl);
       if (id !== photoReq.current) return;
-      setPicked({ ...result, source: "ai" });
-      setGrams(result.grams > 0 ? String(Math.round(result.grams)) : "");
+      setItems(result.items.map((it, i) => ({ ...it, key: i, grams: it.grams > 0 ? String(Math.round(it.grams)) : "" })));
+      setPhotoNote(result.note || "");
     } catch (err) {
       if (id !== photoReq.current) return;
       setAiError(err.message === "no_food" ? "Gak keliatan makanannya, coba foto ulang." : "Gagal baca foto, coba lagi atau input manual.");
@@ -197,25 +212,32 @@ export default function App() {
     setAiLoading(false);
   };
 
+  const scaled = (food, g) => { const m = g / (food.per || 100); return { name: food.name, grams: g, cal: Math.round(food.cal*m), p:+(food.p*m).toFixed(1), c:+(food.c*m).toFixed(1), f:+(food.f*m).toFixed(1) }; };
+  const photoReady = items.length > 0 && items.every(it => +it.grams > 0);
+  const photoTotal = items.reduce((a,it) => { const x = scaled(it, +it.grams || 0); return {cal:a.cal+x.cal, p:a.p+x.p, c:a.c+x.c, f:a.f+x.f}; }, {cal:0,p:0,c:0,f:0});
+
   const addFood = () => {
-    let entry;
-    if (tab === "manual") {
+    let entries;
+    if (tab === "photo") {
+      if (!photoReady) return;
+      const now = Date.now();
+      entries = items.map((it, i) => ({ ...scaled(it, +it.grams), id: now + i, thumb }));
+    } else if (tab === "manual") {
       if (!manual.name || !manual.cal) return;
-      entry = { name: manual.name, grams: +grams||0, cal:+manual.cal, p:+manual.p||0, c:+manual.c||0, f:+manual.f||0, id: Date.now() };
+      entries = [{ name: manual.name, grams: +grams||0, cal:+manual.cal, p:+manual.p||0, c:+manual.c||0, f:+manual.f||0, id: Date.now() }];
     } else {
       if (!picked || !grams) return;
-      const g = +grams, base = picked.per || 100, m = g / base;
-      entry = { name: picked.name, grams: g, cal: Math.round(picked.cal*m), p:+(picked.p*m).toFixed(1), c:+(picked.c*m).toFixed(1), f:+(picked.f*m).toFixed(1), id: Date.now() };
+      entries = [{ ...scaled(picked, +grams), id: Date.now() }];
     }
-    const d = today();
+    const d = selDate;
     const idx = logs.findIndex(l => l.date === d);
-    const up = idx >= 0 ? logs.map((l,i) => i===idx ? {...l, foods:[...l.foods, entry]} : l) : [...logs, { date: d, foods: [entry] }];
+    const up = idx >= 0 ? logs.map((l,i) => i===idx ? {...l, foods:[...l.foods, ...entries]} : l) : [...logs, { date: d, foods: entries }].sort((a,b)=>a.date.localeCompare(b.date));
     saveLogs(cur, up);
     closeAdd();
   };
 
   const removeFood = (fid) => {
-    const d = today();
+    const d = selDate;
     const up = logs.map(l => l.date===d ? {...l, foods: l.foods.filter(f=>f.id!==fid)} : l).filter(l=>l.foods.length>0);
     saveLogs(cur, up);
   };
@@ -223,7 +245,7 @@ export default function App() {
   const closeAdd = () => { resetPhoto(); setModal(null); setSearch(""); setPicked(null); setGrams(""); setTab("search"); setManual({name:"",cal:"",p:"",c:"",f:""}); setAiError(""); };
 
   const profile = profiles.find(p => p.name === cur);
-  const todayFoods = (logs.find(l => l.date === today())?.foods) || [];
+  const todayFoods = (logs.find(l => l.date === selDate)?.foods) || [];
   const tot = todayFoods.reduce((a,f) => ({cal:a.cal+f.cal, p:a.p+f.p, c:a.c+f.c, f:a.f+f.f}), {cal:0,p:0,c:0,f:0});
   const localFiltered = search.length > 0 ? LOCAL_DB.filter(f => f.name.toLowerCase().includes(search.toLowerCase())) : [];
 
@@ -243,7 +265,7 @@ export default function App() {
 
   if (!profiles.length || modal === "newprofile") {
     return (
-      <div className="min-h-screen bg-gray-50 flex items-center justify-center p-4">
+      <div className="min-h-screen bg-[#f5f2ea] flex items-center justify-center p-4">
         <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6 w-full max-w-sm">
           <h2 className="text-lg font-bold text-gray-800 mb-1">{profiles.length ? "Profil Baru" : "Selamat Datang 👋"}</h2>
           <p className="text-sm text-gray-500 mb-5">{profiles.length ? "Tambah orang baru." : "Buat profil untuk mulai tracking."}</p>
@@ -251,10 +273,10 @@ export default function App() {
             <div key={k} className="mb-3">
               <label className="text-xs font-medium text-gray-500 block mb-1">{l}</label>
               <input type={t} placeholder={ph} value={pf[k]} onChange={e=>setPf({...pf,[k]:e.target.value})}
-                className="w-full px-3 py-2.5 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-emerald-400 focus:border-transparent" />
+                className="w-full px-3 py-2.5 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-[#f28c4b] focus:border-transparent" />
             </div>
           ))}
-          <button onClick={addProfile} className="w-full mt-2 py-2.5 bg-emerald-500 text-white font-semibold rounded-xl hover:bg-emerald-600 transition text-sm">Mulai Tracking</button>
+          <button onClick={addProfile} className="w-full mt-2 py-2.5 bg-[#17362c] text-white font-semibold rounded-xl hover:bg-[#0f261f] transition text-sm">Mulai Tracking</button>
           {profiles.length > 0 && <button onClick={()=>setModal(null)} className="w-full mt-2 py-2 text-gray-500 text-sm">Batal</button>}
         </div>
       </div>
@@ -262,17 +284,18 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-gray-50 pb-28">
-      <div className="bg-white border-b border-gray-100 px-4 py-3 flex items-center justify-between sticky top-0 z-20">
-        <div className="flex items-center gap-2">
-          <span className="text-lg">🥗</span>
-          <select value={cur} onChange={e=>switchUser(e.target.value)} className="font-bold text-gray-800 bg-transparent focus:outline-none text-base cursor-pointer">
+    <div className="min-h-screen bg-[#f5f2ea] pb-32">
+      <div className="max-w-md mx-auto">
+      <div className="px-4 pt-4 pb-2 flex items-center justify-between sticky top-0 z-20 bg-[#f5f2ea]/95 backdrop-blur">
+        <div>
+          <p className="text-[11px] font-semibold tracking-widest uppercase text-[#8a8577]">Macro Tracker</p>
+          <select value={cur} onChange={e=>switchUser(e.target.value)} className="font-extrabold text-[#17362c] bg-transparent focus:outline-none text-2xl cursor-pointer -ml-1">
             {profiles.map(p=><option key={p.name} value={p.name}>{p.name}</option>)}
           </select>
         </div>
-        <div className="flex items-center gap-1">
-          <button onClick={()=>setModal("newprofile")} className="text-xs px-2.5 py-1.5 text-emerald-600 hover:bg-emerald-50 rounded-lg font-medium transition">+ Profil</button>
-          <button onClick={()=>{setModal("edit");setPf({tdee:String(profile.tdee),p:String(profile.p),c:String(profile.c),f:String(profile.f)});}} className="text-xs px-2.5 py-1.5 text-gray-500 hover:bg-gray-100 rounded-lg transition">⚙️</button>
+        <div className="flex items-center gap-2">
+          <button onClick={()=>setModal("newprofile")} className="text-xs px-3 py-2 bg-white text-[#17362c] rounded-full font-semibold shadow-sm">+ Profil</button>
+          <button aria-label="Edit target" onClick={()=>{setModal("edit");setPf({tdee:String(profile.tdee),p:String(profile.p),c:String(profile.c),f:String(profile.f)});}} className="w-9 h-9 bg-white rounded-full shadow-sm">⚙️</button>
         </div>
       </div>
 
@@ -284,68 +307,103 @@ export default function App() {
               <div key={k}>
                 <label className="text-xs text-gray-500">{l}</label>
                 <input type="number" value={pf[k]} onChange={e=>setPf({...pf,[k]:e.target.value})}
-                  className="w-full mt-1 px-3 py-2 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-emerald-400" />
+                  className="w-full mt-1 px-3 py-2 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-[#f28c4b]" />
               </div>
             ))}
           </div>
           <div className="flex gap-2 mt-3">
-            <button onClick={updateTarget} className="flex-1 py-2 bg-emerald-500 text-white rounded-xl text-sm font-semibold hover:bg-emerald-600 transition">Simpan</button>
+            <button onClick={updateTarget} className="flex-1 py-2 bg-[#17362c] text-white rounded-xl text-sm font-semibold hover:bg-[#0f261f] transition">Simpan</button>
             <button onClick={()=>setModal(null)} className="px-4 py-2 text-gray-500 text-sm rounded-xl hover:bg-gray-100 transition">Batal</button>
           </div>
         </div>
       )}
 
-      <div className="flex gap-1 mx-4 mt-3 bg-gray-100 rounded-xl p-1">
-        {[["daily","Hari Ini"],["weekly","Mingguan"]].map(([v,l])=>(
-          <button key={v} onClick={()=>setView(v)} className={`flex-1 py-2 text-sm font-medium rounded-lg transition ${view===v?"bg-white text-gray-800 shadow-sm":"text-gray-500"}`}>{l}</button>
+      <div className="flex gap-1 mx-4 mt-2 bg-[#e9e4d8] rounded-full p-1">
+        {[["daily","Harian"],["weekly","Mingguan"]].map(([v,l])=>(
+          <button key={v} onClick={()=>setView(v)} className={`flex-1 py-2 text-sm font-semibold rounded-full transition ${view===v?"bg-white text-[#17362c] shadow-sm":"text-[#8a8577]"}`}>{l}</button>
         ))}
       </div>
 
-      {view === "daily" && profile && (
+      {view === "daily" && profile && (()=>{
+        const left = Math.round(profile.tdee - tot.cal);
+        const pct = profile.tdee > 0 ? Math.min((tot.cal / profile.tdee) * 100, 100) : 0;
+        const isToday = selDate === today();
+        return (
         <div className="px-4 mt-4 space-y-4">
-          <div className="bg-white rounded-2xl border border-gray-100 p-5 shadow-sm flex items-center gap-5">
-            <Ring pct={profile.tdee>0?(tot.cal/profile.tdee)*100:0} size={100} sw={9} color="#10b981">
-              <span className="text-lg font-bold text-gray-800">{Math.round(tot.cal)}</span>
-              <span className="text-[10px] text-gray-400">/ {profile.tdee}</span>
-            </Ring>
-            <div className="flex-1 space-y-3">
-              <Bar label="Protein" cur={tot.p} max={profile.p} color="#6366f1" />
-              <Bar label="Karbo" cur={tot.c} max={profile.c} color="#f59e0b" />
-              <Bar label="Lemak" cur={tot.f} max={profile.f} color="#ef4444" />
-            </div>
+          <div className="grid grid-cols-7 gap-1.5">
+            {getLast7().map(d=>{
+              const on = d.date === selDate;
+              const date = new Date(d.date + "T00:00:00");
+              return (
+                <button key={d.date} onClick={()=>setSelDate(d.date)} aria-pressed={on}
+                  className={`rounded-2xl py-2 flex flex-col items-center gap-0.5 transition ${on?"bg-[#17362c] text-white":"bg-white text-[#17362c]"}`}>
+                  <span className={`text-[10px] ${on?"text-white/70":"text-[#8a8577]"}`}>{date.toLocaleDateString("id-ID",{weekday:"short"})}</span>
+                  <span className="text-sm font-bold">{date.getDate()}</span>
+                  <span className={`w-5 h-1 rounded-full overflow-hidden ${on?"bg-white/20":"bg-[#e9e4d8]"}`}>
+                    <span className="block h-full bg-[#f28c4b]" style={{width:`${profile.tdee>0?Math.min(d.cal/profile.tdee*100,100):0}%`}} />
+                  </span>
+                </button>
+              );
+            })}
           </div>
 
-          {profile.tdee - tot.cal > 0 && (
-            <div className="bg-emerald-50 border border-emerald-100 rounded-xl px-4 py-3 text-sm text-emerald-700">
-              Sisa <strong>{Math.round(profile.tdee - tot.cal)} kcal</strong> lagi hari ini. Gas terus! 💪
+          <div className="bg-[#17362c] rounded-3xl p-5 text-white shadow-lg">
+            <p className="text-xs text-white/60">{left >= 0 ? "Sisa kalori" : "Lewat target"} {isToday ? "hari ini" : new Date(selDate+"T00:00:00").toLocaleDateString("id-ID",{day:"numeric",month:"short"})}</p>
+            <p className="text-6xl font-extrabold tracking-tight mt-1">{Math.abs(left)}<span className="text-base font-medium text-white/60 ml-2">kcal</span></p>
+            <div className="h-3 bg-white/15 rounded-full overflow-hidden mt-4">
+              <div className="h-full bg-[#f28c4b] rounded-full transition-all duration-500" style={{width:`${pct}%`}} />
             </div>
-          )}
+            <p className="text-xs text-white/60 mt-2">{Math.round(tot.cal)} masuk dari target {profile.tdee}</p>
+          </div>
 
-          <div className="bg-white rounded-2xl border border-gray-100 shadow-sm overflow-hidden">
-            <div className="flex items-center justify-between px-4 py-3 border-b border-gray-50">
-              <h3 className="text-sm font-bold text-gray-700">Log Makanan</h3>
-              <span className="text-xs text-gray-400">{new Date().toLocaleDateString("id-ID",{weekday:"long",day:"numeric",month:"short"})}</span>
-            </div>
+          <div className="grid grid-cols-3 gap-2.5">
+            {[["Protein","p","#4a7c59"],["Karbo","c","#e0a526"],["Lemak","f","#c8553d"]].map(([l,k,color])=>{
+              const rest = Math.round(profile[k] - tot[k]);
+              return (
+                <div key={k} className="bg-white rounded-2xl p-3 shadow-sm">
+                  <p className="text-xl font-extrabold text-[#17362c]">{Math.abs(rest)}g</p>
+                  <p className="text-[11px] text-[#8a8577]">{l} {rest>=0?"sisa":"lebih"}</p>
+                  <div className="h-1.5 bg-[#e9e4d8] rounded-full overflow-hidden mt-2">
+                    <div className="h-full rounded-full transition-all duration-300" style={{width:`${profile[k]>0?Math.min(tot[k]/profile[k]*100,100):0}%`,backgroundColor:color}} />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <div>
+            <h3 className="text-sm font-bold text-[#17362c] mb-2">Makanan {isToday ? "hari ini" : "tanggal ini"}</h3>
             {!todayFoods.length ? (
-              <div className="py-8 text-center text-sm text-gray-400">Belum ada makanan hari ini</div>
+              <div className="py-10 text-center text-sm text-[#8a8577] border border-dashed border-[#d6cfbd] rounded-2xl">Belum ada makanan. Tekan tombol Tambah.</div>
             ) : (
-              <div className="divide-y divide-gray-50">
-                {todayFoods.map(f=>(
-                  <div key={f.id} className="px-4 py-3 flex items-center justify-between">
+              <div className="space-y-2.5">
+                {[...todayFoods].reverse().map(f=>(
+                  <div key={f.id} className="bg-white rounded-2xl p-2.5 shadow-sm flex items-center gap-3">
+                    {f.thumb
+                      ? <img src={f.thumb} alt="" className="w-16 h-16 rounded-xl object-cover shrink-0" />
+                      : <div className="w-16 h-16 rounded-xl bg-[#e9e4d8] flex items-center justify-center text-xl font-extrabold text-[#17362c] shrink-0">{f.name.charAt(0).toUpperCase()}</div>}
                     <div className="min-w-0 flex-1">
-                      <p className="text-sm font-medium text-gray-700 truncate">{f.name} · {f.grams}g</p>
-                      <p className="text-xs text-gray-400 mt-0.5">{f.cal} kcal · P{f.p} · C{f.c} · F{f.f}</p>
+                      <p className="text-sm font-semibold text-[#17362c] truncate">{f.name}</p>
+                      <p className="text-xs text-[#8a8577]">{f.grams}g · <strong className="text-[#17362c]">{f.cal} kcal</strong></p>
+                      <p className="text-[11px] mt-1 flex gap-2.5">
+                        <span className="text-[#4a7c59]">P {f.p}g</span><span className="text-[#a87a10]">K {f.c}g</span><span className="text-[#c8553d]">L {f.f}g</span>
+                      </p>
                     </div>
-                    <button onClick={()=>removeFood(f.id)} className="text-gray-300 hover:text-red-400 text-lg transition ml-2 shrink-0">×</button>
+                    <button aria-label={`Hapus ${f.name}`} onClick={()=>removeFood(f.id)} className="text-[#b9b2a0] hover:text-[#c8553d] text-xl px-2">×</button>
                   </div>
                 ))}
               </div>
             )}
           </div>
 
-          <button onClick={()=>setModal("add")} className="w-full py-3 bg-emerald-500 text-white font-semibold rounded-2xl hover:bg-emerald-600 transition shadow-sm text-sm">+ Tambah Makanan</button>
+          <div className="fixed bottom-6 inset-x-0 z-20 pointer-events-none">
+            <div className="max-w-md mx-auto px-4 flex justify-end">
+              <button onClick={()=>setModal("add")} className="pointer-events-auto px-6 py-4 bg-[#f28c4b] text-[#17362c] font-extrabold rounded-full shadow-xl text-sm">+ Tambah</button>
+            </div>
+          </div>
         </div>
-      )}
+        );
+      })()}
 
       {view === "weekly" && profile && (()=>{
         const days = getLast7();
@@ -356,14 +414,14 @@ export default function App() {
             <div className="bg-white rounded-2xl border border-gray-100 p-5 shadow-sm">
               <h3 className="text-sm font-bold text-gray-700 mb-4">Rata-rata 7 Hari</h3>
               <div className="flex items-center gap-5">
-                <Ring pct={profile.tdee>0?(avg.cal/profile.tdee)*100:0} size={90} sw={8} color={avg.cal>=profile.tdee*0.9?"#10b981":"#f59e0b"}>
+                <Ring pct={profile.tdee>0?(avg.cal/profile.tdee)*100:0} size={90} sw={8} color={avg.cal>=profile.tdee*0.9?"#4a7c59":"#e0a526"}>
                   <span className="text-base font-bold text-gray-800">{Math.round(avg.cal)}</span>
                   <span className="text-[10px] text-gray-400">avg</span>
                 </Ring>
                 <div className="flex-1 space-y-2.5">
-                  <Bar label="Protein" cur={avg.p} max={profile.p} color="#6366f1" />
-                  <Bar label="Karbo" cur={avg.c} max={profile.c} color="#f59e0b" />
-                  <Bar label="Lemak" cur={avg.f} max={profile.f} color="#ef4444" />
+                  <Bar label="Protein" cur={avg.p} max={profile.p} color="#4a7c59" />
+                  <Bar label="Karbo" cur={avg.c} max={profile.c} color="#e0a526" />
+                  <Bar label="Lemak" cur={avg.f} max={profile.f} color="#c8553d" />
                 </div>
               </div>
               <p className="text-xs text-gray-500 mt-4 text-center">{hit}/7 hari ≥90% target {hit>=5?"🔥":hit>=3?"👍":"💪"}</p>
@@ -376,7 +434,7 @@ export default function App() {
                     <span className="text-xs text-gray-500 w-16 shrink-0">{d.label}</span>
                     <div className="flex-1 h-6 bg-gray-100 rounded-full overflow-hidden relative">
                       <div className="h-full rounded-full transition-all duration-500"
-                        style={{width:`${Math.min((d.cal/profile.tdee)*100,100)}%`, backgroundColor:d.logged?(d.cal>=profile.tdee*0.9?"#10b981":"#f59e0b"):"#e5e7eb"}} />
+                        style={{width:`${Math.min((d.cal/profile.tdee)*100,100)}%`, backgroundColor:d.logged?(d.cal>=profile.tdee*0.9?"#4a7c59":"#e0a526"):"#e5e7eb"}} />
                       <span className="absolute inset-0 flex items-center justify-center text-[10px] font-medium text-gray-600">
                         {d.logged?`${Math.round(d.cal)} kcal`:"—"}
                       </span>
@@ -389,11 +447,13 @@ export default function App() {
         );
       })()}
 
+      </div>
+
       {modal === "add" && (
         <div className="fixed inset-0 bg-black/40 z-30 flex items-end sm:items-center justify-center" onClick={e=>{if(e.target===e.currentTarget) closeAdd();}}>
           <div className="bg-white w-full max-w-md rounded-t-2xl sm:rounded-2xl max-h-[88vh] flex flex-col">
             <div className="flex items-center justify-between px-4 py-3 border-b border-gray-100 shrink-0">
-              <h3 className="font-bold text-gray-800 text-sm">Tambah Makanan</h3>
+              <h3 className="font-bold text-gray-800 text-sm">Tambah Makanan{selDate !== today() && ` · ${new Date(selDate+"T00:00:00").toLocaleDateString("id-ID",{day:"numeric",month:"short"})}`}</h3>
               <button onClick={closeAdd} className="text-gray-400 hover:text-gray-600 text-xl leading-none">×</button>
             </div>
 
@@ -410,7 +470,7 @@ export default function App() {
                   {tab === "photo" && (
                     <div className="mb-3">
                       {photo && <img src={photo} alt="Foto makanan" className="w-full max-h-48 object-cover rounded-xl mb-2" />}
-                      <label className={`block w-full py-3 text-center border border-dashed border-indigo-300 text-indigo-600 rounded-xl text-sm font-semibold cursor-pointer ${aiLoading?"opacity-50 pointer-events-none":""}`}>
+                      <label className={`block w-full py-3 text-center border border-dashed border-[#f28c4b] text-[#b4561d] rounded-xl text-sm font-semibold cursor-pointer ${aiLoading?"opacity-50 pointer-events-none":""}`}>
                         {photo ? "📷 Ganti foto" : "📷 Ambil / pilih foto"}
                         <input type="file" accept="image/*" onChange={doPhoto} className="hidden" />
                       </label>
@@ -421,10 +481,10 @@ export default function App() {
                     <input ref={inputRef} type="text" placeholder="Ketik makanan apapun..." value={search}
                       onChange={e=>{setSearch(e.target.value);setPicked(null);setAiError("");}}
                       onKeyDown={e=>{if(e.key==="Enter" && search.trim()) doAiSearch();}}
-                      className="flex-1 px-3 py-2.5 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-emerald-400" />
+                      className="flex-1 px-3 py-2.5 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-[#f28c4b]" />
                     {search.trim() && (
                       <button onClick={doAiSearch} disabled={aiLoading}
-                        className="px-3 py-2.5 bg-indigo-500 text-white rounded-xl text-xs font-semibold hover:bg-indigo-600 disabled:opacity-50 transition whitespace-nowrap shrink-0">
+                        className="px-3 py-2.5 bg-[#f28c4b] text-white rounded-xl text-xs font-semibold hover:bg-[#e07a38] disabled:opacity-50 transition whitespace-nowrap shrink-0">
                         {aiLoading ? "..." : "🤖 AI"}
                       </button>
                     )}
@@ -433,25 +493,51 @@ export default function App() {
 
                   {aiLoading && (
                     <div className="flex items-center gap-2 py-4 justify-center">
-                      <div className="w-4 h-4 border-2 border-indigo-400 border-t-transparent rounded-full animate-spin" />
+                      <div className="w-4 h-4 border-2 border-[#f28c4b] border-t-transparent rounded-full animate-spin" />
                       <span className="text-sm text-gray-500">Estimasi macro...</span>
                     </div>
                   )}
 
                   {aiError && <p className="text-xs text-red-500 mb-3 text-center">{aiError}</p>}
 
+                  {tab === "photo" && items.length > 0 && !aiLoading && (
+                    <div className="space-y-2">
+                      <p className="text-[11px] text-gray-400">Gram tebakan AI, edit kalo beda. Tekan × buat buang item.</p>
+                      {items.map(it => {
+                        const x = scaled(it, +it.grams || 0);
+                        return (
+                          <div key={it.key} className="border border-[#f6cfb2] bg-[#fdf1e8] rounded-xl p-3 flex items-center gap-2">
+                            <div className="flex-1 min-w-0">
+                              <p className="text-sm font-medium text-gray-800">{it.name}</p>
+                              <p className="text-xs text-gray-600 mt-0.5">{x.cal} kcal · P{x.p} · C{x.c} · F{x.f}</p>
+                            </div>
+                            <input type="number" inputMode="numeric" aria-label={`Gram ${it.name}`} value={it.grams}
+                              onChange={e=>setItems(items.map(o=>o.key===it.key?{...o,grams:e.target.value}:o))}
+                              className="w-20 px-2 py-2 text-base text-right border border-gray-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-[#f28c4b]" />
+                            <span className="text-xs text-gray-400">g</span>
+                            <button aria-label={`Buang ${it.name}`} onClick={()=>setItems(items.filter(o=>o.key!==it.key))} className="text-gray-400 hover:text-red-400 text-lg px-1">×</button>
+                          </div>
+                        );
+                      })}
+                      <div className="text-xs text-gray-600 bg-gray-50 rounded-lg px-3 py-2">
+                        Total: <strong>{Math.round(photoTotal.cal)} kcal</strong> · P{photoTotal.p.toFixed(1)} · C{photoTotal.c.toFixed(1)} · F{photoTotal.f.toFixed(1)}
+                      </div>
+                      {photoNote && <p className="text-[11px] text-gray-400 italic">{photoNote}</p>}
+                    </div>
+                  )}
+
                   {picked && !aiLoading && (
-                    <div className={`border rounded-xl p-3 mb-3 ${picked.source==="ai" ? "bg-indigo-50 border-indigo-200" : "bg-emerald-50 border-emerald-200"}`}>
+                    <div className={`border rounded-xl p-3 mb-3 ${picked.source==="ai" ? "bg-[#fdf1e8] border-[#f6cfb2]" : "bg-[#eef3ee] border-[#cddccf]"}`}>
                       <div className="flex items-start justify-between">
                         <div>
                           <div className="flex items-center gap-1.5">
                             <p className="text-sm font-medium text-gray-800">{picked.name}</p>
-                            {picked.source==="ai" && <span className="text-[10px] bg-indigo-100 text-indigo-600 px-1.5 py-0.5 rounded-full font-medium">AI</span>}
+                            {picked.source==="ai" && <span className="text-[10px] bg-[#fbe0cd] text-[#b4561d] px-1.5 py-0.5 rounded-full font-medium">AI</span>}
                           </div>
                           <p className="text-xs text-gray-600 mt-1">Per {picked.per||100}g: {picked.cal} kcal · P{picked.p} · C{picked.c} · F{picked.f}</p>
                           {picked.note && <p className="text-[11px] text-gray-400 mt-1 italic">{picked.note}</p>}
                         </div>
-                        <button onClick={()=>{if(tab==="photo"){resetPhoto();return;}setPicked(null);setSearch("");inputRef.current?.focus();}} className="text-xs text-gray-400 hover:text-gray-600 underline ml-2 shrink-0">Ganti</button>
+                        <button onClick={()=>{setPicked(null);setSearch("");inputRef.current?.focus();}} className="text-xs text-gray-400 hover:text-gray-600 underline ml-2 shrink-0">Ganti</button>
                       </div>
                     </div>
                   )}
@@ -468,12 +554,12 @@ export default function App() {
                           </button>
                         ))}
                       </div>
-                      <p className="text-[11px] text-gray-400 mt-2 text-center">Gak nemu? Tekan <span className="font-semibold text-indigo-500">🤖 AI</span> buat estimasi</p>
+                      <p className="text-[11px] text-gray-400 mt-2 text-center">Gak nemu? Tekan <span className="font-semibold text-[#b4561d]">🤖 AI</span> buat estimasi</p>
                     </div>
                   )}
 
                   {tab === "search" && !picked && !aiLoading && search.length > 0 && !localFiltered.length && !aiError && (
-                    <p className="text-sm text-gray-400 text-center py-4">Tekan <span className="font-semibold text-indigo-500">🤖 AI</span> buat estimasi macro</p>
+                    <p className="text-sm text-gray-400 text-center py-4">Tekan <span className="font-semibold text-[#b4561d]">🤖 AI</span> buat estimasi macro</p>
                   )}
 
                   {tab === "search" && !picked && !aiLoading && !search.length && (
@@ -482,10 +568,10 @@ export default function App() {
 
                   {picked && !aiLoading && (
                     <div>
-                      <label className="text-xs font-medium text-gray-500">{tab==="photo" ? "Gram (tebakan AI, edit kalo beda)" : "Berapa gram?"}</label>
+                      <label className="text-xs font-medium text-gray-500">Berapa gram?</label>
                       <input type="number" placeholder="cth: 200" value={grams}
                         onChange={e=>setGrams(e.target.value)}
-                        className="w-full mt-1 px-3 py-2.5 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-emerald-400" />
+                        className="w-full mt-1 px-3 py-2.5 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-[#f28c4b]" />
                       {grams && +grams > 0 && (
                         <div className="mt-2 text-xs text-gray-500 bg-gray-50 rounded-lg px-3 py-2">
                           Estimasi: <strong>{Math.round(picked.cal*(+grams/(picked.per||100)))} kcal</strong> ·{" "}
@@ -502,19 +588,19 @@ export default function App() {
                   <div>
                     <label className="text-xs font-medium text-gray-500">Nama Makanan</label>
                     <input type="text" placeholder="cth: Chicken Katsu" value={manual.name} onChange={e=>setManual({...manual,name:e.target.value})}
-                      className="w-full mt-1 px-3 py-2.5 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-emerald-400" />
+                      className="w-full mt-1 px-3 py-2.5 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-[#f28c4b]" />
                   </div>
                   <div>
                     <label className="text-xs font-medium text-gray-500">Gram</label>
                     <input type="number" placeholder="200" value={grams} onChange={e=>setGrams(e.target.value)}
-                      className="w-full mt-1 px-3 py-2.5 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-emerald-400" />
+                      className="w-full mt-1 px-3 py-2.5 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-[#f28c4b]" />
                   </div>
                   <div className="grid grid-cols-2 gap-3">
                     {[{l:"Kalori (kcal)",k:"cal"},{l:"Protein (g)",k:"p"},{l:"Karbo (g)",k:"c"},{l:"Lemak (g)",k:"f"}].map(({l,k})=>(
                       <div key={k}>
                         <label className="text-xs text-gray-500">{l}</label>
                         <input type="number" value={manual[k]} onChange={e=>setManual({...manual,[k]:e.target.value})}
-                          className="w-full mt-1 px-3 py-2.5 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-emerald-400" />
+                          className="w-full mt-1 px-3 py-2.5 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-[#f28c4b]" />
                       </div>
                     ))}
                   </div>
@@ -524,8 +610,8 @@ export default function App() {
 
             <div className="px-4 pb-4 pt-2 border-t border-gray-100 shrink-0">
               <button onClick={addFood}
-                disabled={tab==="manual" ? (!manual.name||!manual.cal) : (!picked||!grams||aiLoading)}
-                className="w-full py-3 bg-emerald-500 text-white font-semibold rounded-xl hover:bg-emerald-600 transition text-sm disabled:opacity-40 disabled:cursor-not-allowed">
+                disabled={tab==="manual" ? (!manual.name||!manual.cal) : tab==="photo" ? (!photoReady||aiLoading) : (!picked||!grams||aiLoading)}
+                className="w-full py-3 bg-[#17362c] text-white font-semibold rounded-xl hover:bg-[#0f261f] transition text-sm disabled:opacity-40 disabled:cursor-not-allowed">
                 Tambahkan
               </button>
             </div>
