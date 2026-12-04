@@ -133,6 +133,7 @@ export default function App() {
   const [photoNote, setPhotoNote] = useState("");
   const [thumb, setThumb] = useState("");
   const [selDate, setSelDate] = useState(today());
+  const [openMeal, setOpenMeal] = useState(null);
   const inputRef = useRef(null);
   const photoReq = useRef(0);
 
@@ -221,7 +222,7 @@ export default function App() {
     if (tab === "photo") {
       if (!photoReady) return;
       const now = Date.now();
-      entries = items.map((it, i) => ({ ...scaled(it, +it.grams), id: now + i, thumb }));
+      entries = items.map((it, i) => ({ ...scaled(it, +it.grams), id: now + i, mealId: now, thumb }));
     } else if (tab === "manual") {
       if (!manual.name || !manual.cal) return;
       entries = [{ name: manual.name, grams: +grams||0, cal:+manual.cal, p:+manual.p||0, c:+manual.c||0, f:+manual.f||0, id: Date.now() }];
@@ -242,11 +243,24 @@ export default function App() {
     saveLogs(cur, up);
   };
 
+  const removeMeal = (ids) => {
+    if (!window.confirm(`Hapus ${ids.length} item dari makan ini?`)) return;
+    const up = logs.map(l => l.date===selDate ? {...l, foods: l.foods.filter(f=>!ids.includes(f.id))} : l).filter(l=>l.foods.length>0);
+    saveLogs(cur, up);
+  };
+
   const closeAdd = () => { resetPhoto(); setModal(null); setSearch(""); setPicked(null); setGrams(""); setTab("search"); setManual({name:"",cal:"",p:"",c:"",f:""}); setAiError(""); };
 
   const profile = profiles.find(p => p.name === cur);
   const todayFoods = (logs.find(l => l.date === selDate)?.foods) || [];
   const tot = todayFoods.reduce((a,f) => ({cal:a.cal+f.cal, p:a.p+f.p, c:a.c+f.c, f:a.f+f.f}), {cal:0,p:0,c:0,f:0});
+  // Item dari 1 foto digabung jadi 1 makan (data lama dicocokin lewat fotonya)
+  const meals = [];
+  todayFoods.forEach(f => {
+    const key = f.mealId ? "m" + f.mealId : f.thumb || "f" + f.id;
+    const meal = meals.find(m => m.key === key);
+    if (meal) meal.foods.push(f); else meals.push({ key, id: f.id, foods: [f] });
+  });
   const localFiltered = search.length > 0 ? LOCAL_DB.filter(f => f.name.toLowerCase().includes(search.toLowerCase())) : [];
 
   const getLast7 = () => {
@@ -377,7 +391,10 @@ export default function App() {
               <div className="py-10 text-center text-sm text-[#8a8577] border border-dashed border-[#d6cfbd] rounded-2xl">Belum ada makanan. Tekan tombol Tambah.</div>
             ) : (
               <div className="space-y-2.5">
-                {[...todayFoods].reverse().map(f=>(
+                {[...meals].reverse().map(meal=>{
+                  if (meal.foods.length === 1) {
+                    const f = meal.foods[0];
+                    return (
                   <div key={f.id} className="bg-white rounded-2xl p-2.5 shadow-sm flex items-center gap-3">
                     {f.thumb
                       ? <img src={f.thumb} alt="" className="w-16 h-16 rounded-xl object-cover shrink-0" />
@@ -391,7 +408,44 @@ export default function App() {
                     </div>
                     <button aria-label={`Hapus ${f.name}`} onClick={()=>removeFood(f.id)} className="text-[#b9b2a0] hover:text-[#c8553d] text-xl px-2">×</button>
                   </div>
-                ))}
+                    );
+                  }
+                  const sum = meal.foods.reduce((a,f)=>({grams:a.grams+f.grams,cal:a.cal+f.cal,p:a.p+f.p,c:a.c+f.c,f:a.f+f.f}),{grams:0,cal:0,p:0,c:0,f:0});
+                  const open = openMeal === meal.id;
+                  const photoThumb = meal.foods.find(f=>f.thumb)?.thumb;
+                  const title = meal.foods.map(f=>f.name).join(", ");
+                  return (
+                    <div key={meal.id} className="bg-white rounded-2xl shadow-sm overflow-hidden">
+                      <button onClick={()=>setOpenMeal(open?null:meal.id)} aria-expanded={open} className="w-full text-left p-2.5 flex items-center gap-3">
+                        {photoThumb
+                          ? <img src={photoThumb} alt="" className="w-16 h-16 rounded-xl object-cover shrink-0" />
+                          : <div className="w-16 h-16 rounded-xl bg-[#e9e4d8] shrink-0" />}
+                        <div className="min-w-0 flex-1">
+                          <p className="text-sm font-semibold text-[#17362c] truncate">{title}</p>
+                          <p className="text-xs text-[#8a8577]">{meal.foods.length} item · {Math.round(sum.grams)}g · <strong className="text-[#17362c]">{Math.round(sum.cal)} kcal</strong></p>
+                          <p className="text-[11px] mt-1 flex gap-2.5">
+                            <span className="text-[#4a7c59]">P {+sum.p.toFixed(1)}g</span><span className="text-[#a87a10]">K {+sum.c.toFixed(1)}g</span><span className="text-[#c8553d]">L {+sum.f.toFixed(1)}g</span>
+                          </p>
+                        </div>
+                        <span className={`text-[#b9b2a0] px-2 transition-transform ${open?"rotate-180":""}`}>▾</span>
+                      </button>
+                      {open && (
+                        <div className="border-t border-[#eee9dd] px-3 pb-2">
+                          {meal.foods.map(f=>(
+                            <div key={f.id} className="flex items-center gap-2 py-2 border-b border-[#f3efe5]">
+                              <div className="min-w-0 flex-1">
+                                <p className="text-sm text-[#17362c]">{f.name}</p>
+                                <p className="text-[11px] text-[#8a8577]">{f.grams}g · {f.cal} kcal · P{f.p} · K{f.c} · L{f.f}</p>
+                              </div>
+                              <button aria-label={`Hapus ${f.name}`} onClick={()=>removeFood(f.id)} className="text-[#b9b2a0] hover:text-[#c8553d] text-xl px-2">×</button>
+                            </div>
+                          ))}
+                          <button onClick={()=>removeMeal(meal.foods.map(f=>f.id))} className="w-full py-2 text-xs font-semibold text-[#c8553d]">Hapus semua</button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
