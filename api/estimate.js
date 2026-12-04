@@ -18,13 +18,13 @@ export default async function handler(req, res) {
   const apiKey = process.env.ANTHROPIC_API_KEY;
   if (!apiKey) return res.status(500).json({ error: "API key not configured" });
 
-  const format = `Respond ONLY with a JSON object, no markdown, no backticks: {"name":"<cleaned name>","cal":<number>,"p":<protein>,"c":<carbs>,"f":<fat>,"per":100,"note":"<short note in Indonesian>"${isPhoto ? ',"grams":<estimated total weight of the portion in grams>' : ""}}`;
+  const fields = '"name":"<name in Indonesian>","cal":<number>,"p":<protein>,"c":<carbs>,"f":<fat>';
   const content = isPhoto
     ? [
         { type: "image", source: { type: "base64", media_type: "image/jpeg", data: image } },
-        { type: "text", text: `Identify the food in this photo (often Indonesian). Treat the whole plate as one dish. Give calories and macros per 100g, and estimate the total portion weight. If there is no food, respond with {"error":"no_food"}. ${format}` },
+        { type: "text", text: `Identify each food component in this photo separately (often Indonesian), e.g. rice, meatballs, beef, sauce as separate items. Group pieces of the same food into one item. For each item give calories and macros per 100g, and its estimated total weight in grams. If there is no food, respond with {"error":"no_food"}. Respond ONLY with a JSON object, no markdown, no backticks: {"items":[{${fields},"grams":<estimated weight>}],"note":"<short note in Indonesian>"}` },
       ]
-    : `Estimate the macronutrients for this food per 100g: "${food}". ${format}`;
+    : `Estimate the macronutrients for this food per 100g: "${food}". Respond ONLY with a JSON object, no markdown, no backticks: {${fields},"per":100,"note":"<short note>"}`;
 
   try {
     const response = await fetch("https://api.anthropic.com/v1/messages", {
@@ -50,7 +50,12 @@ export default async function handler(req, res) {
     const text = data.content?.filter((b) => b.type === "text").map((b) => b.text).join("") || "";
     const parsed = JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1));
     if (parsed.error) return res.status(422).json(parsed);
-    if (![parsed.cal, parsed.p, parsed.c, parsed.f].every(Number.isFinite)) throw new Error("Bad shape");
+    const valid = (x) => x && [x.cal, x.p, x.c, x.f].every(Number.isFinite);
+    if (isPhoto) {
+      if (!Array.isArray(parsed.items) || !parsed.items.length || !parsed.items.every(valid)) throw new Error("Bad shape");
+      return res.status(200).json(parsed);
+    }
+    if (!valid(parsed)) throw new Error("Bad shape");
     return res.status(200).json({ ...parsed, per: 100 });
   } catch (err) {
     console.error("Estimation error:", err.message);
