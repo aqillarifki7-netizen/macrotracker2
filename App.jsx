@@ -33,7 +33,9 @@ const LOCAL_DB = [
   { name: "Madu", cal: 304, p: 0.3, c: 82, f: 0 },
 ];
 
-const today = () => new Date().toISOString().slice(0, 10);
+// Tanggal pake zona waktu HP, bukan UTC
+const dateKey = (d) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+const today = () => dateKey(new Date());
 const sanitize = (n) => n.replace(/[^a-zA-Z0-9\-_]/g, "_");
 
 // localStorage helpers
@@ -48,6 +50,35 @@ async function aiEstimate(foodName) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ food: foodName }),
   });
+  if (!res.ok) throw new Error("API error");
+  return await res.json();
+}
+
+// Perkecil foto sebelum dikirim biar hemat token
+async function resizeImage(file, max = 1000) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const scale = Math.min(1, max / Math.max(img.width, img.height));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(img.width * scale);
+    canvas.height = Math.round(img.height * scale);
+    canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL("image/jpeg", 0.8);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function aiEstimatePhoto(dataUrl) {
+  const res = await fetch("/api/estimate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ image: dataUrl.split(",")[1] }),
+  });
+  if (res.status === 422) throw new Error("no_food");
   if (!res.ok) throw new Error("API error");
   return await res.json();
 }
@@ -97,7 +128,9 @@ export default function App() {
   const [tab, setTab] = useState("search");
   const [manual, setManual] = useState({ name:"", cal:"", p:"", c:"", f:"" });
   const [pf, setPf] = useState({ name:"", tdee:"2500", p:"150", c:"300", f:"70" });
+  const [photo, setPhoto] = useState("");
   const inputRef = useRef(null);
+  const photoReq = useRef(0);
 
   useEffect(() => {
     const p = store.get("mt-profiles") || [];
@@ -140,6 +173,30 @@ export default function App() {
     setAiLoading(false);
   };
 
+  const resetPhoto = () => { photoReq.current++; setPhoto(""); setPicked(null); setGrams(""); setAiError(""); setAiLoading(false); };
+
+  const doPhoto = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    resetPhoto();
+    const id = photoReq.current;
+    setAiLoading(true);
+    try {
+      const dataUrl = await resizeImage(file);
+      if (id !== photoReq.current) return;
+      setPhoto(dataUrl);
+      const result = await aiEstimatePhoto(dataUrl);
+      if (id !== photoReq.current) return;
+      setPicked({ ...result, source: "ai" });
+      setGrams(result.grams > 0 ? String(Math.round(result.grams)) : "");
+    } catch (err) {
+      if (id !== photoReq.current) return;
+      setAiError(err.message === "no_food" ? "Gak keliatan makanannya, coba foto ulang." : "Gagal baca foto, coba lagi atau input manual.");
+    }
+    setAiLoading(false);
+  };
+
   const addFood = () => {
     let entry;
     if (tab === "manual") {
@@ -163,7 +220,7 @@ export default function App() {
     saveLogs(cur, up);
   };
 
-  const closeAdd = () => { setModal(null); setSearch(""); setPicked(null); setGrams(""); setTab("search"); setManual({name:"",cal:"",p:"",c:"",f:""}); setAiError(""); };
+  const closeAdd = () => { resetPhoto(); setModal(null); setSearch(""); setPicked(null); setGrams(""); setTab("search"); setManual({name:"",cal:"",p:"",c:"",f:""}); setAiError(""); };
 
   const profile = profiles.find(p => p.name === cur);
   const todayFoods = (logs.find(l => l.date === today())?.foods) || [];
@@ -174,7 +231,7 @@ export default function App() {
     const days = [];
     for (let i=6;i>=0;i--) {
       const d = new Date(); d.setDate(d.getDate()-i);
-      const ds = d.toISOString().slice(0,10);
+      const ds = dateKey(d);
       const log = logs.find(l=>l.date===ds);
       const t = log ? log.foods.reduce((a,f)=>({cal:a.cal+f.cal,p:a.p+f.p,c:a.c+f.c,f:a.f+f.f}),{cal:0,p:0,c:0,f:0}) : {cal:0,p:0,c:0,f:0};
       days.push({ date:ds, label: d.toLocaleDateString("id-ID",{weekday:"short",day:"numeric"}), ...t, logged:!!log });
@@ -341,15 +398,25 @@ export default function App() {
             </div>
 
             <div className="flex gap-1 mx-4 mt-3 bg-gray-100 rounded-lg p-0.5 shrink-0">
-              {[["search","🔍 Cari"],["manual","✏️ Manual"]].map(([t,l])=>(
-                <button key={t} onClick={()=>{setTab(t);setPicked(null);setSearch("");}}
+              {[["search","🔍 Cari"],["photo","📷 Foto"],["manual","✏️ Manual"]].map(([t,l])=>(
+                <button key={t} onClick={()=>{resetPhoto();setTab(t);setSearch("");}}
                   className={`flex-1 py-1.5 text-xs font-medium rounded-md transition ${tab===t?"bg-white text-gray-800 shadow-sm":"text-gray-500"}`}>{l}</button>
               ))}
             </div>
 
             <div className="flex-1 overflow-y-auto px-4 py-3 min-h-0">
-              {tab === "search" ? (
+              {tab !== "manual" ? (
                 <>
+                  {tab === "photo" && (
+                    <div className="mb-3">
+                      {photo && <img src={photo} alt="Foto makanan" className="w-full max-h-48 object-cover rounded-xl mb-2" />}
+                      <label className={`block w-full py-3 text-center border border-dashed border-indigo-300 text-indigo-600 rounded-xl text-sm font-semibold cursor-pointer ${aiLoading?"opacity-50 pointer-events-none":""}`}>
+                        {photo ? "📷 Ganti foto" : "📷 Ambil / pilih foto"}
+                        <input type="file" accept="image/*" onChange={doPhoto} className="hidden" />
+                      </label>
+                    </div>
+                  )}
+                  {tab === "search" && (
                   <div className="flex gap-2 mb-3">
                     <input ref={inputRef} type="text" placeholder="Ketik makanan apapun..." value={search}
                       onChange={e=>{setSearch(e.target.value);setPicked(null);setAiError("");}}
@@ -362,6 +429,7 @@ export default function App() {
                       </button>
                     )}
                   </div>
+                  )}
 
                   {aiLoading && (
                     <div className="flex items-center gap-2 py-4 justify-center">
@@ -383,12 +451,12 @@ export default function App() {
                           <p className="text-xs text-gray-600 mt-1">Per {picked.per||100}g: {picked.cal} kcal · P{picked.p} · C{picked.c} · F{picked.f}</p>
                           {picked.note && <p className="text-[11px] text-gray-400 mt-1 italic">{picked.note}</p>}
                         </div>
-                        <button onClick={()=>{setPicked(null);setSearch("");inputRef.current?.focus();}} className="text-xs text-gray-400 hover:text-gray-600 underline ml-2 shrink-0">Ganti</button>
+                        <button onClick={()=>{if(tab==="photo"){resetPhoto();return;}setPicked(null);setSearch("");inputRef.current?.focus();}} className="text-xs text-gray-400 hover:text-gray-600 underline ml-2 shrink-0">Ganti</button>
                       </div>
                     </div>
                   )}
 
-                  {!picked && !aiLoading && search.length > 0 && localFiltered.length > 0 && (
+                  {tab === "search" && !picked && !aiLoading && search.length > 0 && localFiltered.length > 0 && (
                     <div className="mb-3">
                       <p className="text-[11px] text-gray-400 mb-1.5 font-medium uppercase tracking-wide">Hasil Lokal</p>
                       <div className="space-y-0.5 max-h-36 overflow-y-auto">
@@ -404,17 +472,17 @@ export default function App() {
                     </div>
                   )}
 
-                  {!picked && !aiLoading && search.length > 0 && !localFiltered.length && !aiError && (
+                  {tab === "search" && !picked && !aiLoading && search.length > 0 && !localFiltered.length && !aiError && (
                     <p className="text-sm text-gray-400 text-center py-4">Tekan <span className="font-semibold text-indigo-500">🤖 AI</span> buat estimasi macro</p>
                   )}
 
-                  {!picked && !aiLoading && !search.length && (
+                  {tab === "search" && !picked && !aiLoading && !search.length && (
                     <p className="text-sm text-gray-400 text-center py-6">Ketik nama makanan apapun — AI bakal estimasi macro-nya.</p>
                   )}
 
                   {picked && !aiLoading && (
                     <div>
-                      <label className="text-xs font-medium text-gray-500">Berapa gram?</label>
+                      <label className="text-xs font-medium text-gray-500">{tab==="photo" ? "Gram (tebakan AI, edit kalo beda)" : "Berapa gram?"}</label>
                       <input type="number" placeholder="cth: 200" value={grams}
                         onChange={e=>setGrams(e.target.value)}
                         className="w-full mt-1 px-3 py-2.5 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-emerald-400" />
