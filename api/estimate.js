@@ -5,13 +5,26 @@ export default async function handler(req, res) {
   if (req.method === "OPTIONS") return res.status(200).end();
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
 
-  const { food } = req.body;
-  if (!food || typeof food !== "string" || food.length > 200) {
+  const { food, image } = req.body || {};
+  const isPhoto = image !== undefined;
+  if (isPhoto) {
+    if (typeof image !== "string" || !image || image.length > 2000000) {
+      return res.status(400).json({ error: "Invalid image" });
+    }
+  } else if (!food || typeof food !== "string" || food.length > 200) {
     return res.status(400).json({ error: "Invalid food name" });
   }
 
   const apiKey = process.env.ANTHROPIC_API_KEY;
   if (!apiKey) return res.status(500).json({ error: "API key not configured" });
+
+  const format = `Respond ONLY with a JSON object, no markdown, no backticks: {"name":"<cleaned name>","cal":<number>,"p":<protein>,"c":<carbs>,"f":<fat>,"per":100,"note":"<short note in Indonesian>"${isPhoto ? ',"grams":<estimated total weight of the portion in grams>' : ""}}`;
+  const content = isPhoto
+    ? [
+        { type: "image", source: { type: "base64", media_type: "image/jpeg", data: image } },
+        { type: "text", text: `Identify the food in this photo (often Indonesian). Treat the whole plate as one dish. Give calories and macros per 100g, and estimate the total portion weight. If there is no food, respond with {"error":"no_food"}. ${format}` },
+      ]
+    : `Estimate the macronutrients for this food per 100g: "${food}". ${format}`;
 
   try {
     const response = await fetch("https://api.anthropic.com/v1/messages", {
@@ -22,19 +35,25 @@ export default async function handler(req, res) {
         "anthropic-version": "2023-06-01",
       },
       body: JSON.stringify({
-        model: "claude-sonnet-4-6",
-        max_tokens: 300,
-        messages: [{
-          role: "user",
-          content: `Estimate the macronutrients for this food per 100g: "${food}". Respond ONLY with a JSON object, no markdown, no backticks: {"name":"<cleaned name>","cal":<number>,"p":<protein>,"c":<carbs>,"f":<fat>,"per":100,"note":"<short note>"}`,
-        }],
+        model: "claude-sonnet-5-5",
+        max_tokens: 2048,
+        thinking: { type: "between_tools" },
+        output_config: { effort: "low" },
+        messages: [{ role: "user", content }],
       }),
     });
     const data = await response.json();
-    const text = data.content?.map((b) => b.text || "").join("") || "";
-    const parsed = JSON.parse(text.replace(/```json|```/g, "").trim());
-    return res.status(200).json(parsed);
+    if (!response.ok) {
+      console.error("Anthropic error:", response.status, data.error?.message);
+      return res.status(502).json({ error: "AI request failed" });
+    }
+    const text = data.content?.filter((b) => b.type === "text").map((b) => b.text).join("") || "";
+    const parsed = JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1));
+    if (parsed.error) return res.status(422).json(parsed);
+    if (![parsed.cal, parsed.p, parsed.c, parsed.f].every(Number.isFinite)) throw new Error("Bad shape");
+    return res.status(200).json({ ...parsed, per: 100 });
   } catch (err) {
+    console.error("Estimation error:", err.message);
     return res.status(500).json({ error: "Failed to estimate" });
   }
 }
